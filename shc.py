@@ -409,7 +409,6 @@ class Context:
         self.hours = hours
         self.stage = "hardware"
         self.redact = False
-        self.last_target = None
         self.cpu_stats = None
         self.specs = collections.OrderedDict()
         self.results = []
@@ -3113,24 +3112,27 @@ def save_dialog(ctx, stage):
         return
     hide = ctx.redact = ui.yes(
         "Black out serial numbers, MAC addresses and UUIDs?", ctx.redact)
+    cwd = os.getcwd()
+    cwd_label = cwd + (" (RAM only - lost after reboot!)"
+                       if mount_for(cwd)[2] in VOLATILE else "")
     while True:
-        targets = report_targets(ctx)
+        # The current directory is the default; do not list it twice.
+        targets = [t for t in report_targets(ctx) if t[1] != cwd]
         ui.line(" Where to?")
-        for i, (label, _, _) in enumerate(targets, 1):
+        ui.line("  %s %s" % (ui.c("[1]", "cyan"), cwd_label))
+        for i, (label, _, _) in enumerate(targets, 2):
             ui.line("  %s %s" % (ui.c("[%d]" % i, "cyan"), label))
         ui.line("  %s Other folder" % ui.c("[o]", "cyan"))
         ui.line("  %s Cancel" % ui.c("[c]", "cyan"))
-        # Offer the target of the previous report as default.
-        default = next((str(i) for i, t in enumerate(targets, 1)
-                        if t[0] == ctx.last_target), "c")
-        a = ui.choose("Your choice [%s]:" % default, tuple(
-            str(i + 1) for i in range(len(targets))) + ("o", "c"), default)
+        a = ui.choose("Your choice [1]:", ("1",) + tuple(
+            str(i) for i in range(2, len(targets) + 2)) + ("o", "c"), "1")
         if a == "c":
             return
         folder, dev, mounted = None, None, None
-        if a == "o":
-            folder = os.path.expanduser(ui.ask("Folder:"))
-            if not os.path.isdir(folder):
+        if a in ("1", "o"):
+            folder = cwd if a == "1" else os.path.expanduser(
+                ui.ask("Folder:"))
+            if a == "o" and not os.path.isdir(folder):
                 ui.line(ui.c(" Folder does not exist.", "yellow"))
                 continue
             owners = parent_disks(mount_for(folder)[0])
@@ -3139,7 +3141,7 @@ def save_dialog(ctx, stage):
                     "Really write there?"):
                 continue
         else:
-            label, folder, dev = targets[int(a) - 1]
+            _, folder, dev = targets[int(a) - 2]
         try:
             if dev:
                 mounted = tempfile.mkdtemp(prefix="shc-mnt-")
@@ -3151,8 +3153,6 @@ def save_dialog(ctx, stage):
                     continue
                 folder = mounted
             paths = write_report(ctx, stage, folder, hide)
-            if a != "o":
-                ctx.last_target = label
             for p in paths:
                 ui.line(" %s %s" % (ui.badge(OK), os.path.basename(p)
                                     + " on " + dev if dev else p))
@@ -3170,7 +3170,6 @@ def save_dialog(ctx, stage):
                     os.rmdir(mounted)
 
 
-# ---------------------------------------------------------------------------
 # Main program
 # ---------------------------------------------------------------------------
 
