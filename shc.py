@@ -849,16 +849,17 @@ def network_setup(missing):
         ui.line()
         ui.line(" Internet: " + (ui.c("connected", "green") if connected
                                  else ui.c("not connected", "yellow")))
-        ui.line("  %s Wi-Fi" % ui.c("[w]", "cyan"))
-        ui.line("  %s Ethernet (DHCP)" % ui.c("[e]", "cyan"))
-        ui.line("  %s Continue" % ui.c("[c]", "cyan"))
-        a = ui.choose("Your choice [c]:", ("w", "e", "c"), "c")
-        if a == "c":
+        ui.line("  %s Setup network" % ui.c("[n]", "cyan"))
+        ui.line("  %s Start system health check" % ui.c("[s]", "cyan"))
+        a = ui.choose("Your choice [s]:", ("n", "s"), "s")
+        if a == "s":
             break
+        kind = ui.choose("Set up Wi-Fi [w], Ethernet [e] or back [c]:",
+                         ("w", "e", "c"), "c")
         try:
-            if a == "w":
+            if kind == "w":
                 wifi_wizard()
-            else:
+            elif kind == "e":
                 ethernet_setup()
         except KeyboardInterrupt:
             ui.line(ui.c(" Cancelled.", "yellow"))
