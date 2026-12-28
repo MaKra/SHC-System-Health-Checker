@@ -410,6 +410,7 @@ class Context:
         self.stage = "hardware"
         self.redact = False
         self.last_target = None
+        self.cpu_stats = None
         self.specs = collections.OrderedDict()
         self.results = []
         self.secrets = set()
@@ -2458,6 +2459,7 @@ def judge_cpu(st):
 
 def test_cpu(ctx, seconds):
     st = cpu_load(seconds, "CPU load")
+    ctx.cpu_stats = st
     if st["failed"] and not st["errors"]:
         ctx.add("CPU", "CPU load test", SKIP, "Load test failed: "
                 + st["failed"])
@@ -2931,6 +2933,50 @@ def key_data_lines(ctx):
     return lines
 
 
+def health_lines(ctx):
+    """Key health figures at one glance, normally scattered over the specs."""
+    rows = []
+
+    def row(label, value):
+        rows.append("  %-30s %s" % (label, value))
+
+    for d in internal(ctx):
+        f = d["smart"]
+        n = d["name"]
+        if not f:
+            row(n, "no SMART data")
+            continue
+        if f.get("used") is not None:
+            row(n + " lifetime used", "%d%%" % f["used"])
+        if f.get("written"):
+            row(n + " data written", human(f["written"]))
+        row(n + " reallocated sectors", "%d" % (f.get("reallocated") or 0))
+        for key, label in (("pending", "pending sectors"),
+                           ("uncorrectable", "uncorrectable errors"),
+                           ("media_errors", "media errors")):
+            if f.get(key):
+                row(n + " " + label, "%d" % f[key])
+        if f.get("hours") is not None:
+            row(n + " runtime", "%d h" % f["hours"])
+        if f.get("temp") is not None:
+            row(n + " temperature", "%d C" % f["temp"])
+    for b in ctx.batteries:
+        if b["health"]:
+            row(b["name"] + " health",
+                "%.0f%% of original capacity" % b["health"])
+        if b["cycles"]:
+            row(b["name"] + " cycles", "%d" % b["cycles"])
+    if ctx.cpu_stats and ctx.cpu_stats["temps"]:
+        row("CPU max. temperature", "%.0f C under load"
+            % max(ctx.cpu_stats["temps"]))
+    ram = next((r for r in ctx.results if r.name == "RAM test"), None)
+    if ram:
+        row("RAM test", "no errors" if ram.level != CRIT else ram.text)
+    if not rows:
+        return []
+    return heading("Health indicators") + rows
+
+
 def result_lines(title, results, all_details=False):
     lines = heading(title)
     for lvl in (CRIT, WARN, INFO, SKIP, OK):
@@ -2976,7 +3022,7 @@ def report_text(ctx, stage):
                 lines += heading(section)
                 lines.extend("  %-30s %s" % (k, v) for k, v in rows)
         else:
-            lines += key_data_lines(ctx)
+            lines += key_data_lines(ctx) + health_lines(ctx)
         lines += result_lines("Results", stage_results(ctx, stage), True)
         if stage == "automatic":
             lines += result_lines(
@@ -3245,7 +3291,7 @@ def main():
         if ctx.mode:
             run_stage(ctx, "automatic", automatic_tests)
         ui.section("Summary")
-        for text in key_data_lines(ctx) + \
+        for text in key_data_lines(ctx) + health_lines(ctx) + \
                 result_lines("All results", ctx.results) + verdict_lines(ctx):
             ui.line(text)
         if ctx.mode:
