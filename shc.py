@@ -54,7 +54,7 @@ GIB = 1024 * MIB
 
 
 class StopAll(Exception):
-    """User asked to end all tests and go straight to the summary."""
+    """User asked to end the current step."""
 
 
 # ---------------------------------------------------------------------------
@@ -397,16 +397,19 @@ class RawInput:
 # ---------------------------------------------------------------------------
 
 class Result:
-    def __init__(self, area, name, level, text, details=None):
+    def __init__(self, stage, area, name, level, text, details=None):
+        self.stage = stage
         self.area, self.name, self.level = area, name, level
         self.text, self.details = text, list(details or [])
 
 
 class Context:
-    def __init__(self, mode="minimal", hours=8.0):
-        self.mode = mode
+    def __init__(self, hours=8.0):
+        self.mode = None
         self.hours = hours
-        self.started = time.time()
+        self.stage = "hardware"
+        self.redact = False
+        self.last_target = None
         self.specs = collections.OrderedDict()
         self.results = []
         self.secrets = set()
@@ -425,7 +428,8 @@ class Context:
         self.specs.setdefault(section, []).append((key, value or NOT_REPORTED))
 
     def add(self, area, name, level, text, details=None):
-        self.results.append(Result(area, name, level, text, details))
+        self.results.append(Result(self.stage, area, name, level, text,
+                                   details))
         ui.line(" %s %s %s" % (ui.badge(level), ui.c(name + ":", "bold"), text))
         for d in details or []:
             ui.line("          " + ui.c("- " + d, "dim"))
@@ -502,8 +506,7 @@ def install_tools(missing):
         return
     ui.status(" Checking internet connection ...")
     if not online():
-        ui.line(ui.c(" No internet connection. Set up Wi-Fi first or plug in "
-                     "a network cable.", "yellow"))
+        ui.line(ui.c(" No internet connection.", "yellow"))
         return
     if not ROOT and not is_live_system() and not ui.yes(
             "This is not a live system: packages will be installed on this "
@@ -670,15 +673,16 @@ def wpa_config(ssid, sec, password, hidden):
     return "\n".join(lines + ["}", ""])
 
 
-def has_ipv4(iface):
+def ipv4_address(iface):
     _, out = run(["ip", "-4", "addr", "show", "dev", iface, "scope",
                   "global"], 10)
-    return "inet " in out
+    m = re.search(r"inet ([\d.]+)", out)
+    return m.group(1) if m else None
 
 
 def request_dhcp(iface):
     for _ in range(6):
-        if has_ipv4(iface):
+        if ipv4_address(iface):
             return True
         time.sleep(1)
     for cmd in (["dhcpcd", "-4", "-w", "-t", "25", iface],
@@ -686,7 +690,7 @@ def request_dhcp(iface):
                 ["udhcpc", "-i", iface, "-n", "-q"]):
         if have(cmd[0]):
             run(cmd, 40, daemon=True)
-            if has_ipv4(iface):
+            if ipv4_address(iface):
                 return True
     return False
 
@@ -745,7 +749,6 @@ def wifi_connect(backend, iface, ssid, sec, password, hidden):
 
 
 def wifi_wizard():
-    ui.section("Wi-Fi setup")
     ifaces = wifi_interfaces()
     if not ifaces:
         ui.line(ui.c(" No Wi-Fi adapter found (or its firmware is missing).",
@@ -800,36 +803,72 @@ def wifi_wizard():
         if error:
             ui.line(" %s %s" % (ui.badge(WARN), error))
             continue
-        ui.status(" Testing internet access ...")
-        if online():
-            ui.line(" %s Connected, internet works." % ui.badge(OK))
-        else:
-            ui.line(" %s Connected, but no internet access (login page?)."
-                    % ui.badge(WARN))
+        ui.line(" %s Connected, IP address %s" % (
+            ui.badge(OK), ipv4_address(iface) or "unknown"))
         return
 
 
-def prepare():
+def ethernet_setup():
+    """Bring up the first wired port with a cable and get an address."""
+    wifi = wifi_interfaces()
+    ports = [base(p) for p in find("/sys/class/net/*")
+             if exists(p + "/device") and read(p + "/type") == "1" and
+             base(p) not in wifi]
+    if not ports:
+        ui.line(ui.c(" No Ethernet port found.", "yellow"))
+        return
+    ui.status(" Looking for a network cable ...")
+    for port in ports:
+        run(["ip", "link", "set", port, "up"], 10)
+    iface = None
+    for _ in range(8):  # link negotiation takes a few seconds
+        iface = next((p for p in ports if
+                      read("/sys/class/net/%s/carrier" % p) == "1"), None)
+        if iface:
+            break
+        time.sleep(1)
+    if not iface:
+        ui.line(ui.c(" No cable detected on: " + ", ".join(ports), "yellow"))
+        return
+    ui.status(" Requesting an IP address on %s (DHCP) ..." % iface)
+    if not ipv4_address(iface) and wifi_backend() == "nmcli":
+        run(["nmcli", "-w", "30", "device", "connect", iface], 40)
+    if request_dhcp(iface):
+        ui.line(" %s %s connected, IP address %s" % (
+            ui.badge(OK), iface, ipv4_address(iface)))
+    else:
+        ui.line(" %s %s got no IP address (DHCP)." % (ui.badge(WARN), iface))
+
+
+def network_setup(missing):
+    ui.section("Step 1/4: Network setup")
+    ui.line(" Optional. Only needed to install missing tools.")
     while True:
-        missing = tool_check()
-        if not ui.interactive:
-            return
+        ui.status(" Checking internet connection ...")
+        connected = online()
         ui.line()
+        ui.line(" Internet: " + (ui.c("connected", "green") if connected
+                                 else ui.c("not connected", "yellow")))
+        ui.line("  %s Wi-Fi" % ui.c("[w]", "cyan"))
+        ui.line("  %s Ethernet (DHCP)" % ui.c("[e]", "cyan"))
         ui.line("  %s Continue" % ui.c("[c]", "cyan"))
-        ui.line("  %s Set up Wi-Fi" % ui.c("[w]", "cyan"))
-        if missing:
-            ui.line("  %s Install missing tools (needs internet)"
-                    % ui.c("[i]", "cyan"))
-        a = ui.choose("Your choice [c]:", ("c", "w", "i"), "c")
+        a = ui.choose("Your choice [c]:", ("w", "e", "c"), "c")
         if a == "c":
-            return
+            break
         try:
             if a == "w":
                 wifi_wizard()
-            elif missing:
-                install_tools(missing)
+            else:
+                ethernet_setup()
         except KeyboardInterrupt:
             ui.line(ui.c(" Cancelled.", "yellow"))
+    if missing and connected and ui.yes(
+            "Install the %d missing tools now?" % len(missing), default=True):
+        try:
+            install_tools(missing)
+        except KeyboardInterrupt:
+            ui.line(ui.c(" Cancelled.", "yellow"))
+        tool_check()
 
 
 # ---------------------------------------------------------------------------
@@ -1846,17 +1885,15 @@ def test_display(ctx):
                 fill_screen(rgb, slot)
                 if raw.key() in ("q", "Q"):
                     break
-            if ctx.mode != "minimal":
-                gradient_screen()
-                raw.key()
+            gradient_screen()
+            raw.key()
     finally:
         if ui.term == "linux":
             ui.write("\033]R")
         ui.write("\033[0m\033[?25h\033[2J\033[H")
     verdict_question(ctx, "Display", "Display panel",
                      "Was the picture flawless?", "Visible display defects")
-    if ctx.mode != "minimal":
-        test_brightness(ctx)
+    test_brightness(ctx)
 
 
 def gradient_screen():
@@ -2216,7 +2253,7 @@ def test_wireless(ctx):
 def test_battery_load(ctx):
     if not ctx.batteries:
         return
-    minutes = 3 if ctx.mode == "standard" else 5
+    minutes = 3
     ui.line(" Battery test: %d minutes under full load." % minutes)
     a = ui.choose("Unplug the charger, then press Enter (s = skip):",
                   ("", "s"), "")
@@ -2719,14 +2756,14 @@ def test_read(ctx, seconds, full):
 # ---------------------------------------------------------------------------
 
 def guarded(ctx, name, func, *args):
-    """Run one step. Ctrl+C skips it, a second Ctrl+C ends all tests."""
+    """Run one test. Ctrl+C skips it, a second Ctrl+C ends the step."""
     try:
         func(ctx, *args)
     except KeyboardInterrupt:
         ctx.add("Session", name, SKIP, "Skipped by user")
         try:
-            ui.line(ui.c(" Press Ctrl+C again now to go straight to the "
-                         "summary.", "yellow"))
+            ui.line(ui.c(" Press Ctrl+C again now to end this step.",
+                         "yellow"))
             time.sleep(2)
         except KeyboardInterrupt:
             raise StopAll()
@@ -2738,48 +2775,53 @@ def guarded(ctx, name, func, *args):
 
 
 def choose_mode(preset):
+    """Return the test mode, or None to skip the automatic tests."""
     if preset:
         return preset
-    ui.section("Test mode")
     for key, name, text in (
-            ("1", "Minimal", "up to 10 min  - quick check at the seller's"),
-            ("2", "Standard", "up to 60 min  - all functions, longer load"),
-            ("3", "Extended", "overnight     - full drive read, hours of "
-                              "load")):
+            ("1", "Minimal", "up to 10 min  - CPU, RAM, drive self-test"),
+            ("2", "Standard", "up to 45 min  - longer load, drive samples, "
+                              "webcam, Wi-Fi"),
+            ("3", "Extended", "overnight     - hours of load, full drive "
+                              "read"),
+            ("s", "Skip", "no automatic tests")):
         ui.line("  %s %s %s" % (ui.c("[%s]" % key, "cyan"),
                                 ui.c("%-9s" % name, "bold"), text))
-    a = ui.choose("Your choice [1]:", ("1", "2", "3"), "1")
-    return {"1": "minimal", "2": "standard", "3": "extended"}[a]
+    a = ui.choose("Your choice [1]:", ("1", "2", "3", "s"), "1")
+    return {"1": "minimal", "2": "standard", "3": "extended"}.get(a)
 
 
-def interactive_tests(ctx):
-    steps = [("Display", test_display), ("Keyboard", test_keyboard)]
-    if ctx.mode != "minimal":
-        steps += [("Touchpad", test_touchpad), ("USB ports", test_usb),
-                  ("Audio", test_audio),
-                  ("Battery under load", test_battery_load)]
-    for name, func in steps:
-        ui.section(name)
-        a = ui.choose("Run this test? [Y/n]", ("y", "n"), "y")
-        if a == "n":
-            ctx.add("Session", name, SKIP, "Skipped by user")
+def manual_tests(ctx):
+    for name, func in (
+            ("Display", test_display), ("Keyboard", test_keyboard),
+            ("Touchpad", test_touchpad), ("USB ports", test_usb),
+            ("Audio", test_audio), ("Battery under load", test_battery_load)):
+        if name.startswith("Battery") and not ctx.batteries:
             continue
-        guarded(ctx, name, func)
+        ui.line()
+        ui.line(ui.c(" " + name, "bold", "cyan"))
+        if ui.yes("Run this test?", default=True):
+            guarded(ctx, name, func)
+        else:
+            ctx.add("Session", name, SKIP, "Skipped by user")
 
 
 def automatic_tests(ctx):
-    if ctx.mode != "minimal":
-        ui.section("Camera and wireless")
-        guarded(ctx, "Webcam", test_camera)
-        guarded(ctx, "Wireless", test_wireless)
+    """Run all tests of the chosen mode without asking anything."""
     total = ctx.hours * 3600
     cpu, ram, share, wait = {
         "minimal": (120, 120, 0.25, 90),
         "standard": (900, 900, 0.7, 180),
         "extended": (total * 0.25, total * 0.3, 0.85, total * 0.3),
     }[ctx.mode]
-    ui.section("Automatic tests")
-    ui.line(ui.c(" You can leave now. Ctrl+C skips the current test.", "dim"))
+
+    def group(title):
+        ui.line()
+        ui.line(ui.c(" " + title, "bold", "cyan"))
+
+    ui.line()
+    ui.line(ui.c(" Runs without questions, you can leave now. Ctrl+C skips "
+                 "the current test.", "dim"))
     if ctx.mode == "extended":
         ui.line(ui.c(" Keep the charger connected and the lid open.",
                      "yellow"))
@@ -2788,9 +2830,14 @@ def automatic_tests(ctx):
         # Self-tests run inside the drive, so they can overlap with CPU/RAM.
         guarded(ctx, "Drive self-test", start_selftests,
                 "long" if ctx.mode == "extended" else "short")
+        group("CPU")
         guarded(ctx, "CPU load test", test_cpu, int(cpu))
+        group("RAM")
         guarded(ctx, "RAM test", test_ram, int(ram), share)
-        guarded(ctx, "Drive self-test", finish_selftests, wait)
+        group("Storage")
+        # Skipped CPU/RAM tests leave their time to the self-test.
+        guarded(ctx, "Drive self-test", finish_selftests,
+                cpu + ram + wait - (time.time() - began))
         if ctx.mode == "standard":
             guarded(ctx, "Drive read samples", test_read, 480, False)
         elif ctx.mode == "extended":
@@ -2800,6 +2847,12 @@ def automatic_tests(ctx):
         for d in ctx.smart_jobs.values():
             run(["smartctl", "-X", d["dev"]])
         ctx.smart_jobs = {}
+    if ctx.mode != "minimal":
+        group("Camera")
+        guarded(ctx, "Webcam", test_camera)
+        group("Network")
+        guarded(ctx, "Wireless", test_wireless)
+    group("Kernel log")
     guarded(ctx, "Kernel log", check_kernel_log, "During the tests")
 
 
@@ -2849,81 +2902,107 @@ def verdict(ctx):
     return level, head, text
 
 
-def summary_lines(ctx, full):
-    """Summary as text; full=True adds the complete specs for the file."""
-    lines = []
+def heading(title):
+    return ["", ui.c("--- %s " % title, "bold", "cyan") +
+            ui.c("-" * max(3, 70 - len(title)), "cyan")]
 
-    def head(title):
-        lines.append("")
-        lines.append(ui.c("--- %s " % title, "bold", "cyan") +
-                     ui.c("-" * max(3, 70 - len(title)), "cyan"))
 
-    if full:
-        for section, rows in ctx.specs.items():
-            head(section)
-            lines.extend("  %-30s %s" % (k, v) for k, v in rows)
-    else:
-        head("Key data")
-        spec = {(s, k): v for s, rows in ctx.specs.items() for k, v in rows}
-        lines.append("  %-10s %s %s" % (
-            "Device", spec.get(("System", "Manufacturer"), ""),
-            spec.get(("System", "Model"), "")))
-        lines.append("  %-10s %s" % ("CPU", spec.get(("CPU", "Model"), "?")))
-        lines.append("  %-10s %s" % ("RAM", spec.get(
-            ("RAM", "Usable by the system"), "?")))
-        for d in internal(ctx):
-            lines.append("  %-10s %s" % ("Drive", spec.get(
-                ("Storage", d["name"]), "?")))
-        for k, v in ctx.specs.get("Graphics", []):
-            if re.match(r"GPU \d+$", k):
-                lines.append("  %-10s %s" % ("GPU", v))
-        for b in ctx.batteries:
-            if b["health"]:
-                lines.append("  %-10s %.0f%% of original capacity" % (
-                    "Battery", b["health"]))
-    head("Results")
-    for lvl in (CRIT, WARN, INFO, SKIP, OK):
-        for r in ctx.results:
-            if r.level != lvl:
-                continue
-            lines.append("  %s %s: %s" % (ui.badge(lvl), r.name, r.text))
-            if full or lvl in (CRIT, WARN):
-                lines.extend("           - " + d for d in r.details)
-    level, title, text = verdict(ctx)
-    count = collections.Counter(r.level for r in ctx.results)
-    head("Verdict")
-    lines.append("  " + "   ".join("%s %d" % (ui.badge(l), count[l])
-                                   for l in (OK, INFO, WARN, CRIT, SKIP)))
-    lines.append("")
-    lines.append("  " + ui.c(">>> %s <<<" % title, "bold", UI.LEVEL[level][0]))
-    lines.append("  " + text)
+def key_data_lines(ctx):
+    lines = heading("Key data")
+    spec = {(s, k): v for s, rows in ctx.specs.items() for k, v in rows}
+
+    def row(label, value):
+        lines.append("  %-10s %s" % (label, value))
+
+    row("Device", "%s %s" % (spec.get(("System", "Manufacturer"), ""),
+                             spec.get(("System", "Model"), "")))
+    row("Serial", spec.get(("System", "Serial number"), NOT_REPORTED))
+    row("CPU", spec.get(("CPU", "Model"), "?"))
+    row("RAM", spec.get(("RAM", "Usable by the system"), "?"))
+    for d in internal(ctx):
+        row("Drive", spec.get(("Storage", d["name"]), "?"))
+    for k, v in ctx.specs.get("Graphics", []):
+        if re.match(r"GPU \d+$", k):
+            row("GPU", v)
+    for b in ctx.batteries:
+        if b["health"]:
+            row("Battery", "%.0f%% of original capacity" % b["health"])
     return lines
 
 
-def report_text(ctx):
+def result_lines(title, results, all_details=False):
+    lines = heading(title)
+    for lvl in (CRIT, WARN, INFO, SKIP, OK):
+        for r in results:
+            if r.level != lvl:
+                continue
+            lines.append("  %s %s: %s" % (ui.badge(lvl), r.name, r.text))
+            if all_details or lvl in (CRIT, WARN):
+                lines.extend("           - " + d for d in r.details)
+    if not results:
+        lines.append("  None")
+    return lines
+
+
+def verdict_lines(ctx):
+    level, title, text = verdict(ctx)
+    count = collections.Counter(r.level for r in ctx.results)
+    return heading("Overall verdict") + [
+        "  " + "   ".join("%s %d" % (ui.badge(l), count[l])
+                          for l in (OK, INFO, WARN, CRIT, SKIP)), "",
+        "  " + ui.c(">>> %s <<<" % title, "bold", UI.LEVEL[level][0]),
+        "  " + text]
+
+
+STAGES = {"hardware": "Hardware information", "manual": "Manual tests",
+          "automatic": "Automatic tests"}
+
+
+def stage_results(ctx, stage):
+    return [r for r in ctx.results if r.stage == stage]
+
+
+def report_text(ctx, stage):
     color, ui.color = ui.color, False
     try:
-        body = summary_lines(ctx, full=True)
+        lines = ["SHC - System Health Checker v%s" % VERSION,
+                 "Report: " + STAGES[stage],
+                 "Date: " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M")]
+        if stage == "automatic":
+            lines.append("Mode: %s" % ctx.mode)
+        if stage == "hardware":
+            for section, rows in ctx.specs.items():
+                lines += heading(section)
+                lines.extend("  %-30s %s" % (k, v) for k, v in rows)
+        else:
+            lines += key_data_lines(ctx)
+        lines += result_lines("Results", stage_results(ctx, stage), True)
+        if stage == "automatic":
+            lines += result_lines(
+                "Problems from the earlier steps",
+                [r for r in ctx.results if r.stage != stage and
+                 r.level in (CRIT, WARN)])
+            lines += verdict_lines(ctx)
     finally:
         ui.color = color
-    return "\n".join(
-        ["SHC - System Health Checker v%s" % VERSION,
-         "Date: %s   Mode: %s   Duration: %s" % (
-             datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), ctx.mode,
-             duration(time.time() - ctx.started))] + body) + "\n"
+    return "\n".join(lines) + "\n"
 
 
-def report_json(ctx):
-    level, title, text = verdict(ctx)
-    return json.dumps(collections.OrderedDict([
-        ("version", VERSION),
-        ("date", datetime.datetime.now().isoformat(timespec="seconds")),
-        ("mode", ctx.mode),
-        ("verdict", {"level": level, "title": title, "text": text}),
-        ("specs", {s: [{"name": k, "value": v} for k, v in rows]
-                   for s, rows in ctx.specs.items()}),
-        ("results", [vars(r) for r in ctx.results]),
-    ]), indent=2, ensure_ascii=False) + "\n"
+def report_json(ctx, stage):
+    data = collections.OrderedDict([
+        ("version", VERSION), ("report", stage),
+        ("date", datetime.datetime.now().isoformat(timespec="seconds"))])
+    if stage == "hardware":
+        data["specs"] = {s: [{"name": k, "value": v} for k, v in rows]
+                         for s, rows in ctx.specs.items()}
+    else:
+        data["device"] = {k: v for k, v in ctx.specs.get("System", [])}
+    data["results"] = [vars(r) for r in stage_results(ctx, stage)]
+    if stage == "automatic":
+        level, title, text = verdict(ctx)
+        data["mode"] = ctx.mode
+        data["verdict"] = {"level": level, "title": title, "text": text}
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
 def redact(text, secrets):
@@ -2967,10 +3046,11 @@ def report_targets(ctx):
     return targets
 
 
-def write_report(ctx, folder, hide):
-    stem = "shc-report-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+def write_report(ctx, stage, folder, hide):
+    stem = "shc-%s-" % stage + datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     paths = []
-    for ext, text in ((".txt", report_text(ctx)), (".json", report_json(ctx))):
+    for ext, text in ((".txt", report_text(ctx, stage)),
+                      (".json", report_json(ctx, stage))):
         path = os.path.join(folder, stem + ext)
         with open(path, "w", encoding="utf-8") as f:
             f.write(redact(text, ctx.secrets) if hide else text)
@@ -2980,11 +3060,12 @@ def write_report(ctx, folder, hide):
     return paths
 
 
-def save_dialog(ctx):
+def save_dialog(ctx, stage):
     ui.line()
-    if not ui.yes("Save the report to a file?"):
+    if not ui.yes('Save a report for "%s"?' % STAGES[stage]):
         return
-    hide = ui.yes("Black out serial numbers, MAC addresses and UUIDs?")
+    hide = ctx.redact = ui.yes(
+        "Black out serial numbers, MAC addresses and UUIDs?", ctx.redact)
     while True:
         targets = report_targets(ctx)
         ui.line(" Where to?")
@@ -2992,8 +3073,11 @@ def save_dialog(ctx):
             ui.line("  %s %s" % (ui.c("[%d]" % i, "cyan"), label))
         ui.line("  %s Other folder" % ui.c("[o]", "cyan"))
         ui.line("  %s Cancel" % ui.c("[c]", "cyan"))
-        a = ui.choose("Your choice:", tuple(
-            str(i + 1) for i in range(len(targets))) + ("o", "c"), "c")
+        # Offer the target of the previous report as default.
+        default = next((str(i) for i, t in enumerate(targets, 1)
+                        if t[0] == ctx.last_target), "c")
+        a = ui.choose("Your choice [%s]:" % default, tuple(
+            str(i + 1) for i in range(len(targets))) + ("o", "c"), default)
         if a == "c":
             return
         folder, dev, mounted = None, None, None
@@ -3008,7 +3092,7 @@ def save_dialog(ctx):
                     "Really write there?"):
                 continue
         else:
-            _, folder, dev = targets[int(a) - 1]
+            label, folder, dev = targets[int(a) - 1]
         try:
             if dev:
                 mounted = tempfile.mkdtemp(prefix="shc-mnt-")
@@ -3019,7 +3103,9 @@ def save_dialog(ctx):
                     ui.line(ui.c(" Mount failed: " + last_line(out), "yellow"))
                     continue
                 folder = mounted
-            paths = write_report(ctx, folder, hide)
+            paths = write_report(ctx, stage, folder, hide)
+            if a != "o":
+                ctx.last_target = label
             for p in paths:
                 ui.line(" %s %s" % (ui.badge(OK), os.path.basename(p)
                                     + " on " + dev if dev else p))
@@ -3047,11 +3133,11 @@ def parse_args():
     p.add_argument("--hours", type=float, default=8.0,
                    help="time budget for extended mode (default: 8)")
     p.add_argument("--specs-only", action="store_true",
-                   help="only show hardware data, run no tests")
+                   help="stop after the hardware information")
     p.add_argument("--unattended", action="store_true",
-                   help="ask nothing, skip interactive tests")
+                   help="ask nothing, skip network setup and manual tests")
     p.add_argument("--output", metavar="DIR",
-                   help="write the report to DIR without asking")
+                   help="write all reports to DIR without asking")
     p.add_argument("--redact", action="store_true",
                    help="with --output: black out serial numbers")
     p.add_argument("--no-anim", action="store_true")
@@ -3081,14 +3167,10 @@ def ensure_root(args):
 
 
 def inventory(ctx):
-    ui.section("Hardware inventory")
     for name, func in INVENTORY:
         ui.status(" Reading %s ..." % name)
         guarded(ctx, name, func)
     ui.clear_live()
-
-
-def show_specs(ctx):
     lines = []
     for section, rows in ctx.specs.items():
         lines.append("")
@@ -3097,6 +3179,29 @@ def show_specs(ctx):
                      for k, v in rows)
     for text in lines:
         ui.line(text)
+
+
+def offer_report(ctx, stage, args):
+    """Save the report of one step; problems here never end the program."""
+    if args.output:
+        try:
+            for p in write_report(ctx, stage, args.output, args.redact):
+                ui.line(" Report: " + p)
+            return
+        except OSError as e:
+            ui.line(ui.c(" Report could not be written: %s" % e, "red"))
+    try:
+        save_dialog(ctx, stage)
+    except KeyboardInterrupt:
+        ui.line(ui.c(" Report not saved.", "yellow"))
+
+
+def run_stage(ctx, stage, func):
+    ctx.stage = stage
+    try:
+        func(ctx)
+    except (StopAll, KeyboardInterrupt):
+        ui.line(ui.c(" Step ended early.", "yellow"))
 
 
 def main():
@@ -3114,32 +3219,36 @@ def main():
     awake = None
     try:
         ui.banner()
-        prepare()
-        ctx = Context("specs" if args.specs_only else choose_mode(args.mode),
-                      args.hours)
+        missing = tool_check()
+        if ui.interactive:
+            network_setup(missing)
+        ctx = Context(args.hours)
         awake = keep_awake()
-        try:
-            inventory(ctx)
-            show_specs(ctx)
-            if not args.specs_only:
-                if need_console():
-                    interactive_tests(ctx)
-                automatic_tests(ctx)
-        except (StopAll, KeyboardInterrupt):
-            ui.line(ui.c(" Tests ended early.", "yellow"))
+
+        ui.section("Step 2/4: Hardware information")
+        run_stage(ctx, "hardware", inventory)
+        offer_report(ctx, "hardware", args)
+        if args.specs_only:
+            return 0
+
+        if need_console():
+            ui.section("Step 3/4: Manual tests")
+            run_stage(ctx, "manual", manual_tests)
+            for text in result_lines("Manual test results",
+                                     stage_results(ctx, "manual")):
+                ui.line(text)
+            offer_report(ctx, "manual", args)
+
+        ui.section("Step 4/4: Automatic tests")
+        ctx.mode = choose_mode(args.mode)
+        if ctx.mode:
+            run_stage(ctx, "automatic", automatic_tests)
         ui.section("Summary")
-        for text in summary_lines(ctx, full=False):
+        for text in key_data_lines(ctx) + \
+                result_lines("All results", ctx.results) + verdict_lines(ctx):
             ui.line(text)
-        saved = False
-        if args.output:
-            try:
-                for p in write_report(ctx, args.output, args.redact):
-                    ui.line(" Report: " + p)
-                saved = True
-            except OSError as e:
-                ui.line(ui.c(" Report could not be written: %s" % e, "red"))
-        if not saved:
-            save_dialog(ctx)
+        if ctx.mode:
+            offer_report(ctx, "automatic", args)
         ui.line()
         return {CRIT: 2, WARN: 1}.get(ctx.level(), 0)
     except KeyboardInterrupt:
