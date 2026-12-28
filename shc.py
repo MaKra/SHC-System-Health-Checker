@@ -304,8 +304,6 @@ class UI:
                 time.sleep(0.012)
             self.write("\n")
         self.typed(" System Health Checker v%s - used PC inspection" % VERSION)
-        self.line(self.c(" Internal drives are only read, never written to.",
-                         "dim"))
 
     def typed(self, text, *colors):
         colors = colors or ("bold", "white")
@@ -364,15 +362,6 @@ class UI:
         hint = "[Y/n]" if default else "[y/N]"
         return self.choose(prompt + " " + hint, ("y", "n"),
                            "y" if default else "n") == "y"
-
-    def paged(self, lines):
-        """Print lines, stopping per screen: the bare Linux console has no
-        scrollback on current kernels."""
-        room = max(10, shutil.get_terminal_size((80, 25)).lines - 3)
-        for i, text in enumerate(lines):
-            if self.interactive and i and i % room == 0:
-                self.ask(self.c("-- Enter for more --", "dim"))
-            self.line(text)
 
 
 ui = UI()
@@ -1822,13 +1811,13 @@ def need_console():
     return ui.interactive and termios is not None
 
 
-def verdict_question(ctx, area, name, question, bad_text, level=WARN):
+def verdict_question(ctx, area, name, question, bad_text):
     """Ask for a visual/audible result; Enter means 'could not check'."""
     a = ui.choose(question + " [y/n, Enter = skip]", ("y", "n", "s"), "s")
     if a == "y":
         ctx.add(area, name, OK, "Confirmed by user")
     elif a == "n":
-        ctx.add(area, name, level, bad_text)
+        ctx.add(area, name, WARN, bad_text)
     else:
         ctx.add(area, name, SKIP, "Not judged")
 
@@ -2268,29 +2257,6 @@ def test_battery_load(ctx):
     else:
         ctx.add("Battery", "Charging", WARN,
                 "Battery does not react to the charger")
-
-
-CHECKLIST = [
-    ("BIOS access", "Does the BIOS/UEFI setup open without a password?",
-     "BIOS password set or unknown", CRIT),
-    ("Ownership", "Is the device free of company management (asset tags, "
-     "Autopilot/MDM login, Find My)?", "Possible company or theft lock", CRIT),
-    ("Case and hinges", "Are case, hinges and screws in good condition?",
-     "Mechanical damage", WARN),
-    ("Liquid damage", "Is it free of signs of liquid (stains, corrosion, "
-     "sticky keys)?", "Signs of liquid damage", CRIT),
-    ("Charger", "Is a fitting, working charger included?",
-     "Charger missing or defective", WARN),
-]
-
-
-def test_checklist(ctx):
-    ui.line(" Things software cannot check. y = fine, n = problem, "
-            "Enter = skip.")
-    for name, question, bad, level in CHECKLIST:
-        if name == "Charger" and not (is_laptop() or ctx.batteries):
-            continue
-        verdict_question(ctx, "Manual check", name, question, bad, level)
 
 
 # ---------------------------------------------------------------------------
@@ -2790,10 +2756,8 @@ def interactive_tests(ctx):
     steps = [("Display", test_display), ("Keyboard", test_keyboard)]
     if ctx.mode != "minimal":
         steps += [("Touchpad", test_touchpad), ("USB ports", test_usb),
-                  ("Audio", test_audio)]
-    steps.append(("Manual checklist", test_checklist))
-    if ctx.mode != "minimal":
-        steps.append(("Battery under load", test_battery_load))
+                  ("Audio", test_audio),
+                  ("Battery under load", test_battery_load)]
     for name, func in steps:
         ui.section(name)
         a = ui.choose("Run this test? [Y/n]", ("y", "n"), "y")
@@ -3131,7 +3095,8 @@ def show_specs(ctx):
         lines.append(ui.c(" " + section, "bold", "cyan"))
         lines.extend("   %s %s" % (ui.c("%-28s" % k, "dim"), v)
                      for k, v in rows)
-    ui.paged(lines)
+    for text in lines:
+        ui.line(text)
 
 
 def main():
@@ -3163,7 +3128,8 @@ def main():
         except (StopAll, KeyboardInterrupt):
             ui.line(ui.c(" Tests ended early.", "yellow"))
         ui.section("Summary")
-        ui.paged(summary_lines(ctx, full=False))
+        for text in summary_lines(ctx, full=False):
+            ui.line(text)
         saved = False
         if args.output:
             try:
