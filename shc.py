@@ -43,7 +43,7 @@ try:
 except ImportError:  # not on Linux: only the parsers are usable (unit tests)
     fcntl = termios = tty = None
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 BUILD_YEAR = 2026
 
 # Prefix for /sys, /proc and /dev lookups, so tests can point at fixtures.
