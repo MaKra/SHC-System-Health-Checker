@@ -15,6 +15,7 @@ import errno
 import getpass
 import glob
 import hashlib
+import html
 import json
 import math
 import mmap
@@ -30,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 import wave
 import zlib
@@ -410,6 +412,7 @@ class Context:
         self.stage = "hardware"
         self.redact = False
         self.cpu_stats = None
+        self.system_vendor = self.system_model = self.system_serial = ""
         self.specs = collections.OrderedDict()
         self.results = []
         self.secrets = set()
@@ -841,7 +844,7 @@ def ethernet_setup():
 
 
 def network_setup(missing):
-    ui.section("Step 1/4: Network setup")
+    ui.section("Step 1/5: Network setup")
     ui.line(" Optional. Only needed to install missing tools.")
     while True:
         ui.status(" Checking internet connection ...")
@@ -892,6 +895,9 @@ def dmi(name):
 
 def collect_system(ctx):
     s = "System"
+    ctx.system_vendor = dmi("sys_vendor") or ""
+    ctx.system_model = dmi("product_name") or ""
+    ctx.system_serial = dmi("product_serial") or ""
     ctx.spec(s, "Manufacturer", dmi("sys_vendor"))
     ctx.spec(s, "Model", dmi("product_name"))
     ctx.spec(s, "Version", dmi("product_version"))
@@ -1841,6 +1847,312 @@ INVENTORY = [
     ("Kernel log", lambda c: check_kernel_log(c, "Since boot")),
     ("Plausibility", check_plausibility),
 ]
+
+
+# ---------------------------------------------------------------------------
+# Online serial and warranty check (Lenovo)
+# ---------------------------------------------------------------------------
+
+LENOVO_API = "https://pcsupport.lenovo.com/us/en/api/v4"
+LENOVO_CHINA = "https://newthink.lenovo.com.cn/api/ThinkHome/Machine/"
+
+
+def http_json(url, payload=None, headers=None, timeout=20):
+    """GET or POST a small JSON document. Returns (data, error message)."""
+    hdr = {"user-agent": "Mozilla/5.0 (X11; Linux x86_64) SHC/" + VERSION,
+           "accept": "application/json"}
+    hdr.update(headers or {})
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        hdr["content-type"] = "application/json"
+    error = None
+    for attempt in (0, 1):  # one retry, for shaky Wi-Fi at the seller's
+        if attempt:
+            time.sleep(1)
+        try:
+            req = urllib.request.Request(url, data=body, headers=hdr)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8", "replace")), None
+        except OSError as e:
+            code = getattr(e, "code", None)
+            reason = getattr(e, "reason", e)
+            error = "HTTP %s" % code if code else str(reason)[:100]
+            if not code or code not in (408, 429, 500, 502, 503, 504):
+                return None, error
+    return None, error
+
+
+def strip_html(fragment):
+    text = re.sub(r"(?i)<br\s*/?>", " / ", fragment or "")
+    return " ".join(re.sub(r"<[^>]+>", " ", html.unescape(text)).split())
+
+
+def spec_rows(table_html):
+    """Parse the specification table from Lenovo's support site."""
+    rows = {}
+    for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", table_html or "",
+                          re.I | re.S):
+        cells = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.I | re.S)
+        if len(cells) < 2:
+            continue
+        label = strip_html(cells[0]).lower()
+        values = " | ".join(dict.fromkeys(
+            v for v in (strip_html(c) for c in cells[1:]) if v))
+        if label and values:
+            rows[label] = values
+    return rows
+
+
+def spec_value(rows, *labels):
+    for label in labels:
+        if rows.get(label):
+            return rows[label]
+    return None
+
+
+def any_date(value):
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", value or "")
+    if not m:
+        return None
+    try:
+        return datetime.date(*(int(g) for g in m.groups()))
+    except ValueError:
+        return None
+
+
+def short_cpu(text):
+    """Lenovo often puts the short model in parentheses at the end."""
+    m = re.search(r"\(([^()]+)\)\s*$", text or "")
+    return m.group(1).strip() if m else (text or "").strip() or None
+
+
+def normalize_serial(text):
+    return re.sub(r"[^A-Z0-9]", "", (text or "").upper()) or None
+
+
+def fill(info, values, source):
+    """Fill missing fields of the lookup result, remembering the source."""
+    for key, value in values.items():
+        if value and not info[key]:
+            info[key] = value
+            if source not in info["sources"]:
+                info["sources"].append(source)
+
+
+def warranty_dates(entries, info, source):
+    """Widest warranty window from a list of {start,end} records."""
+    starts = [d for d in (any_date(e.get("startDate") or e.get("start_date"))
+                          for e in entries) if d]
+    ends = [d for d in (any_date(e.get("endDate") or e.get("end_date"))
+                        for e in entries) if d]
+    fill(info, {"start": min(starts) if starts else None,
+                "end": max(ends) if ends else None}, source)
+
+
+def lenovo_support_site(sn, info):
+    """Lenovo's own warranty lookup: product, dates, shipped configuration."""
+    headers = {"referer": "https://pcsupport.lenovo.com/us/en/"
+                          "warranty-lookup",
+               "x-requested-with": "XMLHttpRequest"}
+    products, err = http_json(LENOVO_API + "/mse/getproducts?" +
+                              urllib.parse.urlencode({"productId": sn}),
+                              headers=headers)
+    if err:
+        return err
+    if not isinstance(products, list) or not products:
+        info["absent"] = True
+        return None
+    path = products[0].get("Id", "").split("/")
+    machine_type = path[-3] if len(path) >= 3 else None
+    fill(info, {"product": clean(products[0].get("Name"))},
+         "Lenovo support site")
+    if not machine_type:
+        return "no machine type in the product list"
+    reply, err = http_json(LENOVO_API + "/upsell/redport/getIbaseInfo",
+                           payload={"serialNumber": sn,
+                                    "machineType": machine_type,
+                                    "country": "us", "language": "en"},
+                           headers=dict(headers,
+                                        origin="https://pcsupport.lenovo.com"))
+    if err:
+        return err
+    data = reply.get("data") if isinstance(reply, dict) else None
+    if not data:
+        desc = dig(reply, "msg", "desc") or "no record"
+        if re.search(r"not found|no record", desc, re.I):
+            return None  # known product, but no warranty record
+        return "support site: " + last_line(desc)
+    machine = data.get("machineInfo") or {}
+    rows = spec_rows(machine.get("specification"))
+    fill(info, {"model": clean(machine.get("productName")),
+                "mtm": clean(machine.get("product")) or
+                       (path[-2] if len(path) >= 2 else None),
+                "cpu": short_cpu(spec_value(rows, "processor", "cpu")),
+                "ram": spec_value(rows, "memory", "ram"),
+                "disk": spec_value(rows, "hard drive", "storage", "disk")},
+         "Lenovo support site")
+    warranties = data.get("baseWarranties") or []
+    if not warranties and data.get("currentWarranty"):
+        warranties = [data["currentWarranty"]]
+    warranty_dates(warranties, info, "Lenovo support site")
+    return None
+
+
+def lenovo_parts_db(sn, info):
+    """Lenovo's Chinese parts database: MTM, production date, factory parts."""
+    source = "Lenovo parts database"
+    reply, err = http_json(LENOVO_CHINA + "MachineListInfo?" +
+                           urllib.parse.urlencode({"sn": sn}))
+    if err:
+        return err
+    machine = dig(reply, "data", "data") if isinstance(reply, dict) else None
+    if machine:
+        fill(info, {"mtm": clean(machine.get("machine_mtm")),
+                    "model": clean(machine.get("product_model")),
+                    "made": any_date(machine.get("product_date"))}, source)
+    reply, err = http_json(LENOVO_CHINA + "WarrantyListInfo?" +
+                           urllib.parse.urlencode({"sn": sn}))
+    if err:
+        return err
+    entries = (dig(reply, "data", "detail_data", "onsite_data") or
+               dig(reply, "data", "detail_data", "warranty_data") or [])
+    if entries:
+        warranty_dates(entries, info, source)
+    reply, err = http_json(LENOVO_CHINA + "ConfigListInfo?" +
+                           urllib.parse.urlencode({"sn": sn}))
+    if err:
+        return err
+    parts = {}
+    for section in (reply.get("data") if isinstance(reply, dict) else []) or []:
+        for item in section.get("data") or []:
+            name = (item.get("material_name") or "").split(".", 1)[-1]
+            note = clean(item.get("material_notes"))
+            key = ("cpu" if "cpu" in name.lower() else
+                   "ram" if "\u5185\u5b58" in name else
+                   "disk" if any(w in name for w in
+                                 ("\u786c\u76d8", "\u56fa\u6001",
+                                  "\u78c1\u76d8")) else None)
+            if note and key:
+                parts.setdefault(key, []).append(
+                    note + (" (upgrade)" if "\u5347\u7ea7" in note else ""))
+    fill(info, {k: " + ".join(dict.fromkeys(v)) for k, v in parts.items()},
+         source)
+    return None
+
+
+def warranty_lookup(sn):
+    """Ask Lenovo what this serial number is registered as."""
+    info = {"model": None, "mtm": None, "product": None, "start": None,
+            "end": None, "made": None, "cpu": None, "ram": None,
+            "disk": None, "sources": [], "errors": []}
+    for source in (lenovo_support_site, lenovo_parts_db):
+        err = source(sn, info)
+        if err:
+            info["errors"].append(err)
+    return info
+
+
+def check_warranty(ctx):
+    s = "Warranty (online)"
+    vendor = (ctx.system_vendor or "").lower()
+    if "lenovo" not in vendor and "ibm" not in vendor:
+        ctx.add("Warranty", "Online lookup", SKIP,
+                "Supported for Lenovo devices so far; this one reports as "
+                + (ctx.system_vendor or "an unknown manufacturer"))
+        return
+    if not online():
+        ctx.add("Warranty", "Online lookup", SKIP,
+                "No internet connection")
+        return
+    sn = normalize_serial(ctx.system_serial)
+    if ui.interactive:
+        sn = normalize_serial(ui.ask(
+            "Serial number to check%s:" % (" [" + sn + "]" if sn else ""),
+            sn or "")) or sn
+    if not sn or not 4 <= len(sn) <= 12:
+        ctx.add("Warranty", "Online lookup", SKIP,
+                "No usable serial number")
+        return
+    if ui.interactive and not ui.yes("Query Lenovo now?", default=True):
+        ctx.add("Warranty", "Online lookup", SKIP, "Skipped by user")
+        return
+    ui.status(" Asking Lenovo about serial %s ..." % sn)
+    info = warranty_lookup(sn)
+    ui.clear_live()
+    ctx.secrets.add(sn)
+    known = ("model", "mtm", "product", "start", "end", "made", "cpu",
+             "ram", "disk")
+    if not any(info[k] for k in known):
+        if info["errors"]:
+            ctx.add("Warranty", "Online lookup", SKIP,
+                    "Lookup failed: " + "; ".join(info["errors"][:2]))
+        else:
+            ctx.add("Warranty", "Online lookup", WARN,
+                    "Lenovo has no record of this serial number - mistyped, "
+                    "or the mainboard comes from another device")
+        return
+    ctx.spec(s, "Serial checked", sn, secret=True)
+    if info["product"]:
+        ctx.spec(s, "Listed as", info["product"])
+    if info["model"]:
+        ctx.spec(s, "Model", info["model"])
+    if info["mtm"]:
+        ctx.spec(s, "Machine type (MTM)", info["mtm"])
+    if info["made"]:
+        ctx.spec(s, "Produced on", info["made"].isoformat())
+    if info["start"]:
+        ctx.spec(s, "Warranty from", info["start"].isoformat())
+    if info["end"]:
+        ctx.spec(s, "Warranty until", info["end"].isoformat())
+    for label, key in (("Shipped CPU", "cpu"), ("Shipped RAM", "ram"),
+                       ("Shipped storage", "disk")):
+        if info[key]:
+            ctx.spec(s, label, info[key])
+    ctx.spec(s, "Data sources", ", ".join(info["sources"]))
+    today = datetime.date.today()
+    if info["end"]:
+        if info["end"] >= today:
+            ctx.add("Warranty", "Warranty status", OK,
+                    "Active until " + info["end"].isoformat())
+        else:
+            ctx.add("Warranty", "Warranty status", INFO,
+                    "Expired on " + info["end"].isoformat())
+    elif info["start"]:
+        ctx.add("Warranty", "Warranty status", INFO,
+                "Started on " + info["start"].isoformat() +
+                ", no end date on record")
+    else:
+        ctx.add("Warranty", "Warranty status", INFO,
+                "No warranty dates on record")
+    online_name = info["model"] or info["product"]
+    if online_name and ctx.system_model:
+        words = lambda t: set(w for w in re.findall(r"[a-z0-9]+", t.lower())
+                             if len(w) >= 3)
+        local = " ".join((ctx.system_model, dmi("product_version") or ""))
+        if words(online_name) & words(ctx.system_model) or \
+                (info["mtm"] and info["mtm"][:4].lower() in local.lower()):
+            ctx.add("Warranty", "Model match", OK,
+                    "Online record matches the hardware")
+        else:
+            ctx.add("Warranty", "Model match", WARN,
+                    "Serial is registered as a different model",
+                    ["Registered as: " + online_name,
+                     "Hardware reports: " + ctx.system_model])
+    if info["made"]:
+        age_hours = (today - info["made"]).total_seconds() / 3600
+        for d in internal(ctx):
+            hours = (d["smart"] or {}).get("hours")
+            if hours and hours > age_hours:
+                ctx.add("Warranty", "Age of " + d["name"], WARN,
+                        "Drive runtime %d h is longer than the device has "
+                        "existed (produced %s): drive from another device, "
+                        "or the counter was reset"
+                        % (hours, info["made"].isoformat()))
+    ui.line()
+    ui.line(ui.c(" " + s, "bold", "cyan"))
+    for key, value in ctx.specs.get(s, []):
+        ui.line("   %s %s" % (ui.c("%-28s" % key, "dim"), value))
 
 
 # ---------------------------------------------------------------------------
@@ -3000,8 +3312,8 @@ def verdict_lines(ctx):
         "  " + text]
 
 
-STAGES = {"hardware": "Hardware information", "manual": "Manual tests",
-          "automatic": "Automatic tests"}
+STAGES = {"hardware": "Hardware information", "warranty": "Serial and warranty",
+          "manual": "Manual tests", "automatic": "Automatic tests"}
 
 
 def stage_results(ctx, stage):
@@ -3016,7 +3328,7 @@ def report_text(ctx, stage):
                  "Date: " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M")]
         if stage == "automatic":
             lines.append("Mode: %s" % ctx.mode)
-        if stage == "hardware":
+        if stage in ("hardware", "warranty"):
             for section, rows in ctx.specs.items():
                 lines += heading(section)
                 lines.extend("  %-30s %s" % (k, v) for k, v in rows)
@@ -3271,21 +3583,25 @@ def main():
         ctx = Context(args.hours)
         awake = keep_awake()
 
-        ui.section("Step 2/4: Hardware information")
+        ui.section("Step 2/5: Hardware information")
         run_stage(ctx, "hardware", inventory)
         offer_report(ctx, "hardware", args)
         if args.specs_only:
             return 0
 
+        ui.section("Step 3/5: Serial and warranty")
+        run_stage(ctx, "warranty", check_warranty)
+        offer_report(ctx, "warranty", args)
+
         if need_console():
-            ui.section("Step 3/4: Manual tests")
+            ui.section("Step 4/5: Manual tests")
             run_stage(ctx, "manual", manual_tests)
             for text in result_lines("Manual test results",
                                      stage_results(ctx, "manual")):
                 ui.line(text)
             offer_report(ctx, "manual", args)
 
-        ui.section("Step 4/4: Automatic tests")
+        ui.section("Step 5/5: Automatic tests")
         ctx.mode = choose_mode(args.mode)
         if ctx.mode:
             run_stage(ctx, "automatic", automatic_tests)
