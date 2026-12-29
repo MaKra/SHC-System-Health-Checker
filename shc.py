@@ -843,27 +843,26 @@ def ethernet_setup():
         ui.line(" %s %s got no IP address (DHCP)." % (ui.badge(WARN), iface))
 
 
-def network_setup(missing, next_label="Start system health check",
-                 title="Step 1/4: Network setup"):
-    ui.section(title)
-    ui.line(" Optional. Only needed to install missing tools.")
+def network_setup(missing):
+    """Connect to a network and offer to install the missing tools."""
+    ui.section("Network setup")
+    ui.line(" Needed for the warranty check, and to install missing tools.")
     while True:
         ui.status(" Checking internet connection ...")
         connected = online()
         ui.line()
         ui.line(" Internet: " + (ui.c("connected", "green") if connected
                                  else ui.c("not connected", "yellow")))
-        ui.line("  %s Setup network" % ui.c("[n]", "cyan"))
-        ui.line("  %s %s" % (ui.c("[s]", "cyan"), next_label))
-        a = ui.choose("Your choice [s]:", ("n", "s"), "s")
-        if a == "s":
+        ui.line("  %s Wi-Fi" % ui.c("[w]", "cyan"))
+        ui.line("  %s Ethernet (DHCP)" % ui.c("[e]", "cyan"))
+        ui.line("  %s Done" % ui.c("[d]", "cyan"))
+        a = ui.choose("Your choice [d]:", ("w", "e", "d"), "d")
+        if a == "d":
             break
-        kind = ui.choose("Set up Wi-Fi [w], Ethernet [e] or back [c]:",
-                         ("w", "e", "c"), "c")
         try:
-            if kind == "w":
+            if a == "w":
                 wifi_wizard()
-            elif kind == "e":
+            else:
                 ethernet_setup()
         except KeyboardInterrupt:
             ui.line(ui.c(" Cancelled.", "yellow"))
@@ -2082,7 +2081,8 @@ def check_warranty(ctx):
         return
     if not online():
         ctx.add("Warranty", "Online lookup", SKIP,
-                "No internet connection")
+                "No internet connection - set one up in the main menu "
+                "first")
         return
     sn = normalize_serial(ctx.system_serial)
     if not sn or not 4 <= len(sn) <= 12:
@@ -3576,26 +3576,23 @@ def run_stage(ctx, stage, func):
         ui.line(ui.c(" Step ended early.", "yellow"))
 
 
-def health_check(ctx, missing, args):
-    """Full run: network setup, hardware, manual and automatic tests."""
-    if ui.interactive:
-        network_setup(missing)
-
-    ui.section("Step 2/4: Hardware information")
+def health_check(ctx, args):
+    """Full run: hardware information, manual and automatic tests."""
+    ui.section("Step 1/3: Hardware information")
     run_stage(ctx, "hardware", inventory)
     offer_report(ctx, "hardware", args)
     if args.specs_only:
         return
 
     if need_console():
-        ui.section("Step 3/4: Manual tests")
+        ui.section("Step 2/3: Manual tests")
         run_stage(ctx, "manual", manual_tests)
         for text in result_lines("Manual test results",
                                  stage_results(ctx, "manual")):
             ui.line(text)
         offer_report(ctx, "manual", args)
 
-    ui.section("Step 4/4: Automatic tests")
+    ui.section("Step 3/3: Automatic tests")
     ctx.mode = choose_mode(args.mode)
     if ctx.mode:
         run_stage(ctx, "automatic", automatic_tests)
@@ -3661,8 +3658,6 @@ def warranty_menu(ctx):
 
 def warranty_check(ctx, args):
     """Standalone serial and warranty lookup."""
-    if not online():
-        network_setup([], "Continue", "Network setup")
     run_stage(ctx, "warranty", warranty_menu)
     offer_report(ctx, "warranty", args)
     ui.line()
@@ -3671,14 +3666,20 @@ def warranty_check(ctx, args):
 def main_menu(ctx, missing, args):
     while True:
         ui.section("Main menu")
+        ui.line("  %s Network setup" % ui.c("[n]", "cyan"))
         ui.line("  %s System health check" % ui.c("[s]", "cyan"))
         ui.line("  %s Check serial and warranty" % ui.c("[w]", "cyan"))
         ui.line("  %s Quit" % ui.c("[q]", "cyan"))
-        a = ui.choose("Your choice [s]:", ("s", "w", "q"), "s")
+        a = ui.choose("Your choice [s]:", ("n", "s", "w", "q"), "s")
         if a == "q":
             return
-        if a == "s":
-            health_check(ctx, missing, args)
+        if a == "n":
+            try:
+                network_setup(missing)
+            except KeyboardInterrupt:
+                ui.line(ui.c(" Cancelled.", "yellow"))
+        elif a == "s":
+            health_check(ctx, args)
         else:
             warranty_check(ctx, args)
 
@@ -3705,7 +3706,7 @@ def main():
         if args.warranty:
             warranty_check(ctx, args)
         elif not ui.interactive:
-            health_check(ctx, missing, args)
+            health_check(ctx, args)
         else:
             main_menu(ctx, missing, args)
         return {CRIT: 2, WARN: 1}.get(ctx.level(), 0)

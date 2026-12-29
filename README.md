@@ -36,18 +36,18 @@ After the tool check, the main menu offers:
 
 | Choice | What happens |
 |--------|--------------|
-| `[s]` System health check | The four-step run below |
+| `[n]` Network setup | Connect via Wi-Fi or Ethernet (DHCP), install missing tools |
+| `[s]` System health check | The three-step run below |
 | `[w]` Check serial and warranty | Online lookup at the manufacturer (Lenovo so far): registered model, production date, warranty status, shipped parts. The serial comes from auto detection or manual entry |
 | `[q]` Quit | Leave the program |
 
-The health check runs in four steps:
+The health check runs in three steps:
 
 | Step | What happens |
 |------|--------------|
-| 1. Network setup | Optional: connect via Wi-Fi or Ethernet, install missing tools |
-| 2. Hardware information | Model, serials, CPU, RAM modules, drives with SMART, battery, display, sensors |
-| 3. Manual tests | Display colors, keyboard, touchpad, USB ports, audio, battery under load - each one can be skipped |
-| 4. Automatic tests | Runs without questions: CPU load, RAM, drive self-test, read test, webcam, Wi-Fi |
+| 1. Hardware information | Model, serials, CPU, RAM modules, drives with SMART, battery, display, sensors |
+| 2. Manual tests | Display colors, keyboard, touchpad, USB ports, audio, battery under load - each one can be skipped |
+| 3. Automatic tests | Runs without questions: CPU load, RAM, drive self-test, read test, webcam, Wi-Fi |
 
 After the hardware, manual, automatic and warranty steps you can save a report.
 
