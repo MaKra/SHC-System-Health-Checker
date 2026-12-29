@@ -3593,11 +3593,13 @@ def ensure_root(args):
               + sys.argv[1:])
 
 
-def inventory(ctx):
+def inventory(ctx, show=True):
     for name, func in INVENTORY:
         ui.status(" Reading %s ..." % name)
         guarded(ctx, name, func)
     ui.clear_live()
+    if not show:
+        return
     lines = []
     for section, rows in ctx.specs.items():
         lines.append("")
@@ -3631,23 +3633,26 @@ def run_stage(ctx, stage, func):
         ui.line(ui.c(" Step ended early.", "yellow"))
 
 
-def health_check(ctx, args):
-    """Full run: hardware information, manual and automatic tests."""
-    ui.section("Step 1/3: Hardware information")
+def hardware_check(ctx, args):
+    """Read out and judge the hardware: specs and drive health."""
+    ui.section("Hardware information")
     run_stage(ctx, "hardware", inventory)
     offer_report(ctx, "hardware", args)
-    if args.specs_only:
-        return
 
+
+def health_check(ctx, args):
+    """Full run: manual and automatic tests."""
+    if not ctx.specs:  # the tests need the collected drives and batteries
+        run_stage(ctx, "hardware", lambda c: inventory(c, show=False))
     if need_console():
-        ui.section("Step 2/3: Manual tests")
+        ui.section("Step 1/2: Manual tests")
         run_stage(ctx, "manual", manual_tests)
         for text in result_lines("Manual test results",
                                  stage_results(ctx, "manual")):
             ui.line(text)
         offer_report(ctx, "manual", args)
 
-    ui.section("Step 3/3: Automatic tests")
+    ui.section("Step 2/2: Automatic tests")
     ctx.mode = choose_mode(args.mode)
     if ctx.mode:
         run_stage(ctx, "automatic", automatic_tests)
@@ -3722,10 +3727,11 @@ def main_menu(ctx, missing, args):
     while True:
         ui.section("Main menu")
         ui.line("  %s Network setup" % ui.c("[n]", "cyan"))
+        ui.line("  %s Hardware information" % ui.c("[h]", "cyan"))
         ui.line("  %s System health check" % ui.c("[s]", "cyan"))
         ui.line("  %s Check serial and warranty" % ui.c("[w]", "cyan"))
         ui.line("  %s Quit" % ui.c("[q]", "cyan"))
-        a = ui.choose("Your choice [s]:", ("n", "s", "w", "q"), "s")
+        a = ui.choose("Your choice [s]:", ("n", "h", "s", "w", "q"), "s")
         if a == "q":
             return
         if a == "n":
@@ -3733,6 +3739,8 @@ def main_menu(ctx, missing, args):
                 network_setup(missing)
             except KeyboardInterrupt:
                 ui.line(ui.c(" Cancelled.", "yellow"))
+        elif a == "h":
+            hardware_check(ctx, args)
         elif a == "s":
             health_check(ctx, args)
         else:
@@ -3761,7 +3769,9 @@ def main():
         if args.warranty:
             warranty_check(ctx, args)
         elif not ui.interactive:
-            health_check(ctx, args)
+            hardware_check(ctx, args)
+            if not args.specs_only:
+                health_check(ctx, args)
         else:
             main_menu(ctx, missing, args)
         return {CRIT: 2, WARN: 1}.get(ctx.level(), 0)

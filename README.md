@@ -37,17 +37,17 @@ After the tool check, the main menu offers:
 | Choice | What happens |
 |--------|--------------|
 | `[n]` Network setup | Connect via Wi-Fi or Ethernet (DHCP), install missing tools |
-| `[s]` System health check | The three-step run below |
+| `[h]` Hardware information | Model, serials, CPU, RAM modules, drives with SMART, battery, display, sensors |
+| `[s]` System health check | The two-step run below |
 | `[w]` Check serial and warranty | Online lookup at the manufacturer (Lenovo so far): registered model, production and ship date, warranty status, full shipped configuration. The serial comes from auto detection or manual entry |
 | `[q]` Quit | Leave the program |
 
-The health check runs in three steps:
+The health check runs in two steps:
 
 | Step | What happens |
 |------|--------------|
-| 1. Hardware information | Model, serials, CPU, RAM modules, drives with SMART, battery, display, sensors |
-| 2. Manual tests | Display colors, keyboard, touchpad, USB ports, audio, battery under load - each one can be skipped |
-| 3. Automatic tests | Runs without questions: CPU load, RAM, drive self-test, read test, webcam, Wi-Fi |
+| 1. Manual tests | Display colors, keyboard, touchpad, USB ports, audio, battery under load - each one can be skipped |
+| 2. Automatic tests | Runs without questions: CPU load, RAM, drive self-test, read test, webcam, Wi-Fi |
 
 After the hardware, manual, automatic and warranty steps you can save a report.
 
@@ -62,7 +62,7 @@ SHC flags a serial unknown to Lenovo, a model that does not match the
 hardware, and drives that have apparently run longer than the device has
 existed.
 
-## Test modes (step 3)
+## Test modes (step 2)
 
 | Mode | Duration | What it does |
 |------|----------|--------------|
