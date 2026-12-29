@@ -843,8 +843,9 @@ def ethernet_setup():
         ui.line(" %s %s got no IP address (DHCP)." % (ui.badge(WARN), iface))
 
 
-def network_setup(missing):
-    ui.section("Step 1/5: Network setup")
+def network_setup(missing, next_label="Start system health check",
+                 title="Step 1/4: Network setup"):
+    ui.section(title)
     ui.line(" Optional. Only needed to install missing tools.")
     while True:
         ui.status(" Checking internet connection ...")
@@ -853,7 +854,7 @@ def network_setup(missing):
         ui.line(" Internet: " + (ui.c("connected", "green") if connected
                                  else ui.c("not connected", "yellow")))
         ui.line("  %s Setup network" % ui.c("[n]", "cyan"))
-        ui.line("  %s Start system health check" % ui.c("[s]", "cyan"))
+        ui.line("  %s %s" % (ui.c("[s]", "cyan"), next_label))
         a = ui.choose("Your choice [s]:", ("n", "s"), "s")
         if a == "s":
             break
@@ -1942,6 +1943,7 @@ def fill(info, values, source):
 
 def warranty_dates(entries, info, source):
     """Widest warranty window from a list of {start,end} records."""
+    entries = [e for e in entries if isinstance(e, dict)]
     starts = [d for d in (any_date(e.get("startDate") or e.get("start_date"))
                           for e in entries) if d]
     ends = [d for d in (any_date(e.get("endDate") or e.get("end_date"))
@@ -1963,9 +1965,13 @@ def lenovo_support_site(sn, info):
     if not isinstance(products, list) or not products:
         info["absent"] = True
         return None
-    path = products[0].get("Id", "").split("/")
+    product = next((p for p in products if isinstance(p, dict)), None)
+    if not product:
+        info["absent"] = True
+        return None
+    path = product.get("Id", "").split("/")
     machine_type = path[-3] if len(path) >= 3 else None
-    fill(info, {"product": clean(products[0].get("Name"))},
+    fill(info, {"product": clean(product.get("Name"))},
          "Lenovo support site")
     if not machine_type:
         return "no machine type in the product list"
@@ -1978,12 +1984,16 @@ def lenovo_support_site(sn, info):
     if err:
         return err
     data = reply.get("data") if isinstance(reply, dict) else None
+    if not isinstance(data, dict):
+        data = None
     if not data:
         desc = dig(reply, "msg", "desc") or "no record"
         if re.search(r"not found|no record", desc, re.I):
             return None  # known product, but no warranty record
         return "support site: " + last_line(desc)
-    machine = data.get("machineInfo") or {}
+    machine = data.get("machineInfo")
+    if not isinstance(machine, dict):
+        machine = {}
     rows = spec_rows(machine.get("specification"))
     fill(info, {"model": clean(machine.get("productName")),
                 "mtm": clean(machine.get("product")) or
@@ -1992,8 +2002,10 @@ def lenovo_support_site(sn, info):
                 "ram": spec_value(rows, "memory", "ram"),
                 "disk": spec_value(rows, "hard drive", "storage", "disk")},
          "Lenovo support site")
-    warranties = data.get("baseWarranties") or []
-    if not warranties and data.get("currentWarranty"):
+    warranties = data.get("baseWarranties")
+    if not isinstance(warranties, list):
+        warranties = []
+    if not warranties and isinstance(data.get("currentWarranty"), dict):
         warranties = [data["currentWarranty"]]
     warranty_dates(warranties, info, "Lenovo support site")
     return None
@@ -2007,7 +2019,7 @@ def lenovo_parts_db(sn, info):
     if err:
         return err
     machine = dig(reply, "data", "data") if isinstance(reply, dict) else None
-    if machine:
+    if isinstance(machine, dict):
         fill(info, {"mtm": clean(machine.get("machine_mtm")),
                     "model": clean(machine.get("product_model")),
                     "made": any_date(machine.get("product_date"))}, source)
@@ -2015,17 +2027,22 @@ def lenovo_parts_db(sn, info):
                            urllib.parse.urlencode({"sn": sn}))
     if err:
         return err
-    entries = (dig(reply, "data", "detail_data", "onsite_data") or
-               dig(reply, "data", "detail_data", "warranty_data") or [])
-    if entries:
+    detail = dig(reply, "data", "detail_data")
+    entries = (detail.get("onsite_data") or detail.get("warranty_data")
+               if isinstance(detail, dict) else None)
+    if isinstance(entries, list) and entries:
         warranty_dates(entries, info, source)
     reply, err = http_json(LENOVO_CHINA + "ConfigListInfo?" +
                            urllib.parse.urlencode({"sn": sn}))
     if err:
         return err
     parts = {}
-    for section in (reply.get("data") if isinstance(reply, dict) else []) or []:
-        for item in section.get("data") or []:
+    sections = reply.get("data") if isinstance(reply, dict) else None
+    for section in sections if isinstance(sections, list) else []:
+        items = section.get("data") if isinstance(section, dict) else None
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
             name = (item.get("material_name") or "").split(".", 1)[-1]
             note = clean(item.get("material_notes"))
             key = ("cpu" if "cpu" in name.lower() else
@@ -2055,6 +2072,10 @@ def warranty_lookup(sn):
 
 def check_warranty(ctx):
     s = "Warranty (online)"
+    if not ctx.system_vendor:  # standalone run, without the inventory
+        ctx.system_vendor = dmi("sys_vendor") or ""
+        ctx.system_serial = dmi("product_serial") or ""
+        ctx.system_model = dmi("product_name") or ""
     vendor = (ctx.system_vendor or "").lower()
     if "lenovo" not in vendor and "ibm" not in vendor:
         ctx.add("Warranty", "Online lookup", SKIP,
@@ -3492,6 +3513,8 @@ def parse_args():
                    help="time budget for extended mode (default: 8)")
     p.add_argument("--specs-only", action="store_true",
                    help="stop after the hardware information")
+    p.add_argument("--warranty", action="store_true",
+                   help="only check the serial number online")
     p.add_argument("--unattended", action="store_true",
                    help="ask nothing, skip network setup and manual tests")
     p.add_argument("--output", metavar="DIR",
@@ -3562,6 +3585,62 @@ def run_stage(ctx, stage, func):
         ui.line(ui.c(" Step ended early.", "yellow"))
 
 
+def health_check(ctx, missing, args):
+    """Full run: network setup, hardware, manual and automatic tests."""
+    if ui.interactive:
+        network_setup(missing)
+
+    ui.section("Step 2/4: Hardware information")
+    run_stage(ctx, "hardware", inventory)
+    offer_report(ctx, "hardware", args)
+    if args.specs_only:
+        return
+
+    if need_console():
+        ui.section("Step 3/4: Manual tests")
+        run_stage(ctx, "manual", manual_tests)
+        for text in result_lines("Manual test results",
+                                 stage_results(ctx, "manual")):
+            ui.line(text)
+        offer_report(ctx, "manual", args)
+
+    ui.section("Step 4/4: Automatic tests")
+    ctx.mode = choose_mode(args.mode)
+    if ctx.mode:
+        run_stage(ctx, "automatic", automatic_tests)
+    ui.section("Summary")
+    for text in key_data_lines(ctx) + health_lines(ctx) + \
+            result_lines("All results", ctx.results) + verdict_lines(ctx):
+        ui.line(text)
+    if ctx.mode:
+        offer_report(ctx, "automatic", args)
+    ui.line()
+
+
+def warranty_check(ctx, args):
+    """Standalone serial and warranty lookup."""
+    if not online():
+        network_setup([], "Continue", "Network setup")
+    run_stage(ctx, "warranty", check_warranty)
+    offer_report(ctx, "warranty", args)
+    ui.line()
+
+
+def main_menu(ctx, missing, args):
+    while True:
+        ui.section("Main menu")
+        ui.line("  %s System health check" % ui.c("[s]", "cyan"))
+        ui.line("  %s Check serial and warranty" % ui.c("[w]", "cyan"))
+        ui.line("  %s Quit" % ui.c("[q]", "cyan"))
+        a = ui.choose("Your choice [s]:", ("s", "w", "q"), "s")
+        if a == "q":
+            return
+        if a == "s":
+            health_check(ctx, missing, args)
+        else:
+            warranty_check(ctx, args)
+
+
 def main():
     args = parse_args()
     if not sys.platform.startswith("linux"):
@@ -3578,40 +3657,15 @@ def main():
     try:
         ui.banner()
         missing = tool_check()
-        if ui.interactive:
-            network_setup(missing)
         ctx = Context(args.hours)
         awake = keep_awake()
 
-        ui.section("Step 2/5: Hardware information")
-        run_stage(ctx, "hardware", inventory)
-        offer_report(ctx, "hardware", args)
-        if args.specs_only:
-            return 0
-
-        ui.section("Step 3/5: Serial and warranty")
-        run_stage(ctx, "warranty", check_warranty)
-        offer_report(ctx, "warranty", args)
-
-        if need_console():
-            ui.section("Step 4/5: Manual tests")
-            run_stage(ctx, "manual", manual_tests)
-            for text in result_lines("Manual test results",
-                                     stage_results(ctx, "manual")):
-                ui.line(text)
-            offer_report(ctx, "manual", args)
-
-        ui.section("Step 5/5: Automatic tests")
-        ctx.mode = choose_mode(args.mode)
-        if ctx.mode:
-            run_stage(ctx, "automatic", automatic_tests)
-        ui.section("Summary")
-        for text in key_data_lines(ctx) + health_lines(ctx) + \
-                result_lines("All results", ctx.results) + verdict_lines(ctx):
-            ui.line(text)
-        if ctx.mode:
-            offer_report(ctx, "automatic", args)
-        ui.line()
+        if args.warranty:
+            warranty_check(ctx, args)
+        elif not ui.interactive:
+            health_check(ctx, missing, args)
+        else:
+            main_menu(ctx, missing, args)
         return {CRIT: 2, WARN: 1}.get(ctx.level(), 0)
     except KeyboardInterrupt:
         ui.line("\n Bye.")

@@ -32,15 +32,24 @@ Or just copy `shc.py` onto the stick beforehand - it is a single file.
 
 ## How a run looks
 
+After the tool check, the main menu offers:
+
+| Choice | What happens |
+|--------|--------------|
+| `[s]` System health check | The four-step run below |
+| `[w]` Check serial and warranty | Online lookup at the manufacturer (Lenovo so far): registered model, production date, warranty status, shipped parts |
+| `[q]` Quit | Leave the program |
+
+The health check runs in four steps:
+
 | Step | What happens |
 |------|--------------|
 | 1. Network setup | Optional: connect via Wi-Fi or Ethernet, install missing tools |
 | 2. Hardware information | Model, serials, CPU, RAM modules, drives with SMART, battery, display, sensors |
-| 3. Serial and warranty | Online lookup at the manufacturer (Lenovo so far): registered model, production date, warranty status, shipped parts |
-| 4. Manual tests | Display colors, keyboard, touchpad, USB ports, audio, battery under load - each one can be skipped |
-| 5. Automatic tests | Runs without questions: CPU load, RAM, drive self-test, read test, webcam, Wi-Fi |
+| 3. Manual tests | Display colors, keyboard, touchpad, USB ports, audio, battery under load - each one can be skipped |
+| 4. Automatic tests | Runs without questions: CPU load, RAM, drive self-test, read test, webcam, Wi-Fi |
 
-After steps 2, 3, 4 and 5 you can save a report.
+After the hardware, manual, automatic and warranty steps you can save a report.
 
 ## Test modes (step 4)
 
@@ -76,6 +85,7 @@ Serial numbers, MAC addresses and UUIDs can be blacked out on request.
 |--------|--------|
 | `--mode minimal/standard/extended` | Skip the mode question |
 | `--specs-only` | Stop after the hardware information |
+| `--warranty` | Only check the serial number online |
 | `--unattended` | Ask nothing, skip network setup and manual tests |
 | `--output DIR` | Write all reports to DIR without asking |
 | `--redact` | Black out serial numbers (with `--output`) |
