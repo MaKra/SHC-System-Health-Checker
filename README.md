@@ -37,7 +37,7 @@ After the tool check, the main menu offers:
 | Choice | What happens |
 |--------|--------------|
 | `[s]` System health check | The four-step run below |
-| `[w]` Check serial and warranty | Online lookup at the manufacturer (Lenovo so far): registered model, production date, warranty status, shipped parts |
+| `[w]` Check serial and warranty | Online lookup at the manufacturer (Lenovo so far): registered model, production date, warranty status, shipped parts. The serial comes from auto detection or manual entry |
 | `[q]` Quit | Leave the program |
 
 The health check runs in four steps:

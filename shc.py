@@ -1854,6 +1854,7 @@ INVENTORY = [
 # Online serial and warranty check (Lenovo)
 # ---------------------------------------------------------------------------
 
+WARRANTY_VENDORS = {"lenovo": "Lenovo"}
 LENOVO_API = "https://pcsupport.lenovo.com/us/en/api/v4"
 LENOVO_CHINA = "https://newthink.lenovo.com.cn/api/ThinkHome/Machine/"
 
@@ -2071,11 +2072,8 @@ def warranty_lookup(sn):
 
 
 def check_warranty(ctx):
+    """One online lookup, using vendor and serial already in ctx."""
     s = "Warranty (online)"
-    if not ctx.system_vendor:  # standalone run, without the inventory
-        ctx.system_vendor = dmi("sys_vendor") or ""
-        ctx.system_serial = dmi("product_serial") or ""
-        ctx.system_model = dmi("product_name") or ""
     vendor = (ctx.system_vendor or "").lower()
     if "lenovo" not in vendor and "ibm" not in vendor:
         ctx.add("Warranty", "Online lookup", SKIP,
@@ -2087,16 +2085,9 @@ def check_warranty(ctx):
                 "No internet connection")
         return
     sn = normalize_serial(ctx.system_serial)
-    if ui.interactive:
-        sn = normalize_serial(ui.ask(
-            "Serial number to check%s:" % (" [" + sn + "]" if sn else ""),
-            sn or "")) or sn
     if not sn or not 4 <= len(sn) <= 12:
         ctx.add("Warranty", "Online lookup", SKIP,
                 "No usable serial number")
-        return
-    if ui.interactive and not ui.yes("Query Lenovo now?", default=True):
-        ctx.add("Warranty", "Online lookup", SKIP, "Skipped by user")
         return
     ui.status(" Asking Lenovo about serial %s ..." % sn)
     info = warranty_lookup(sn)
@@ -3617,11 +3608,62 @@ def health_check(ctx, missing, args):
     ui.line()
 
 
+def choose_vendor():
+    """Let the user pick a supported manufacturer. None means back."""
+    keys = list(WARRANTY_VENDORS)
+    ui.line()
+    for i, key in enumerate(keys, 1):
+        ui.line("  %s %s" % (ui.c("[%d]" % i, "cyan"),
+                             WARRANTY_VENDORS[key]))
+    ui.line("  %s Back" % ui.c("[b]", "cyan"))
+    a = ui.choose("Manufacturer [%s]:" % WARRANTY_VENDORS[keys[0]],
+                  tuple(str(i) for i in range(1, len(keys) + 1)) + ("b",),
+                  "1")
+    return keys[int(a) - 1] if a != "b" else None
+
+
+def warranty_menu(ctx):
+    """Ask how to identify the device, then run the online lookup."""
+    if not ctx.system_vendor:  # standalone run, without the inventory
+        ctx.system_vendor = dmi("sys_vendor") or ""
+        ctx.system_serial = dmi("product_serial") or ""
+        ctx.system_model = dmi("product_name") or ""
+    if not ui.interactive:
+        check_warranty(ctx)  # unattended: firmware data only
+        return
+    while True:
+        hint = ("serial %s, %s" % (ctx.system_serial, ctx.system_vendor)
+                if ctx.system_serial else "no serial in the firmware")
+        ui.line()
+        ui.line("  %s Auto detection (%s)" % (ui.c("[1]", "cyan"), hint))
+        ui.line("  %s Manual entry" % ui.c("[2]", "cyan"))
+        a = ui.choose("Your choice [1]:", ("1", "2"), "1")
+        if a == "1":
+            if ctx.system_serial:
+                check_warranty(ctx)
+                return
+            ui.line(ui.c(" The firmware has no usable serial number.",
+                         "yellow"))
+        else:
+            vendor = choose_vendor()
+            if not vendor:
+                continue
+            sn = normalize_serial(ui.ask("Serial number:"))
+            if not sn or not 4 <= len(sn) <= 12:
+                ui.line(ui.c(" That is not a usable serial number.",
+                             "yellow"))
+                continue
+            ctx.system_vendor = WARRANTY_VENDORS[vendor]
+            ctx.system_serial = sn
+            check_warranty(ctx)
+            return
+
+
 def warranty_check(ctx, args):
     """Standalone serial and warranty lookup."""
     if not online():
         network_setup([], "Continue", "Network setup")
-    run_stage(ctx, "warranty", check_warranty)
+    run_stage(ctx, "warranty", warranty_menu)
     offer_report(ctx, "warranty", args)
     ui.line()
 
