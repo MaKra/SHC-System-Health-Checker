@@ -26,6 +26,7 @@ import re
 import select
 import shutil
 import signal
+import ssl
 import struct
 import subprocess
 import sys
@@ -1858,6 +1859,9 @@ LENOVO_API = "https://pcsupport.lenovo.com/us/en/api/v4"
 LENOVO_CHINA = "https://newthink.lenovo.com.cn/api/ThinkHome/Machine/"
 
 
+UNVERIFIED_HOSTS = set()
+
+
 def http_json(url, payload=None, headers=None, timeout=20):
     """GET or POST a small JSON document. Returns (data, error message)."""
     hdr = {"user-agent": "Mozilla/5.0 (X11; Linux x86_64) SHC/" + VERSION,
@@ -1867,18 +1871,34 @@ def http_json(url, payload=None, headers=None, timeout=20):
     if payload is not None:
         body = json.dumps(payload).encode("utf-8")
         hdr["content-type"] = "application/json"
+
+    def send(context=None):
+        req = urllib.request.Request(url, data=body, headers=hdr)
+        with urllib.request.urlopen(req, timeout=timeout,
+                                    context=context) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+
     error = None
     for attempt in (0, 1):  # one retry, for shaky Wi-Fi at the seller's
         if attempt:
             time.sleep(1)
         try:
-            req = urllib.request.Request(url, data=body, headers=hdr)
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read().decode("utf-8", "replace")), None
+            return send(), None
         except OSError as e:
             code = getattr(e, "code", None)
             reason = getattr(e, "reason", e)
             error = "HTTP %s" % code if code else str(reason)[:100]
+            if not code and "CERTIFICATE_VERIFY_FAILED" in str(e):
+                # Minimal systems sometimes lack the root certificates.
+                try:
+                    UNVERIFIED_HOSTS.add(
+                        urllib.parse.urlsplit(url).hostname)
+                    context = ssl.create_default_context()
+                    context.check_hostname = False
+                    context.verify_mode = ssl.CERT_NONE
+                    return send(context), None
+                except OSError:
+                    pass
             if not code or code not in (408, 429, 500, 502, 503, 504):
                 return None, error
     return None, error
@@ -1995,9 +2015,14 @@ def lenovo_support_site(sn, info):
     if not isinstance(machine, dict):
         machine = {}
     rows = spec_rows(machine.get("specification"))
+    info["specs"] = rows
     fill(info, {"model": clean(machine.get("productName")),
                 "mtm": clean(machine.get("product")) or
                        (path[-2] if len(path) >= 2 else None),
+                "made": any_date(machine.get("buildDate")),
+                "shipped": any_date(machine.get("shipDate")),
+                "ship_to": clean(machine.get("shipToCountry")),
+                "eos": any_date(machine.get("eosDate")),
                 "cpu": short_cpu(spec_value(rows, "processor", "cpu")),
                 "ram": spec_value(rows, "memory", "ram"),
                 "disk": spec_value(rows, "hard drive", "storage", "disk")},
@@ -2008,6 +2033,12 @@ def lenovo_support_site(sn, info):
     if not warranties and isinstance(data.get("currentWarranty"), dict):
         warranties = [data["currentWarranty"]]
     warranty_dates(warranties, info, "Lenovo support site")
+    names = " | ".join(dict.fromkeys(
+        w.get("name") for w in warranties
+        if isinstance(w, dict) and w.get("name")))
+    fill(info, {"warranty_type": names,
+                "contract": "yes" if data.get("hasActiveContract")
+                else None}, "Lenovo support site")
     return None
 
 
@@ -2061,8 +2092,10 @@ def lenovo_parts_db(sn, info):
 def warranty_lookup(sn):
     """Ask Lenovo what this serial number is registered as."""
     info = {"model": None, "mtm": None, "product": None, "start": None,
-            "end": None, "made": None, "cpu": None, "ram": None,
-            "disk": None, "sources": [], "errors": []}
+            "end": None, "made": None, "shipped": None, "ship_to": None,
+            "eos": None, "warranty_type": None, "contract": None,
+            "cpu": None, "ram": None, "disk": None, "specs": [],
+            "sources": [], "errors": []}
     for source in (lenovo_support_site, lenovo_parts_db):
         err = source(sn, info)
         if err:
@@ -2094,7 +2127,7 @@ def check_warranty(ctx):
     ui.clear_live()
     ctx.secrets.add(sn)
     known = ("model", "mtm", "product", "start", "end", "made", "cpu",
-             "ram", "disk")
+             "ram", "disk", "specs")
     if not any(info[k] for k in known):
         if info["errors"]:
             ctx.add("Warranty", "Online lookup", SKIP,
@@ -2104,6 +2137,12 @@ def check_warranty(ctx):
                     "Lenovo has no record of this serial number - mistyped, "
                     "or the mainboard comes from another device")
         return
+    if UNVERIFIED_HOSTS:
+        ctx.add("Warranty", "Certificate check", INFO,
+                "Could not verify the connection to " + ", ".join(
+                    sorted(UNVERIFIED_HOSTS)) + " - the data comes over an "
+                "unverified connection (missing root certificates)")
+    today = datetime.date.today()
     ctx.spec(s, "Serial checked", sn, secret=True)
     if info["product"]:
         ctx.spec(s, "Listed as", info["product"])
@@ -2113,16 +2152,29 @@ def check_warranty(ctx):
         ctx.spec(s, "Machine type (MTM)", info["mtm"])
     if info["made"]:
         ctx.spec(s, "Produced on", info["made"].isoformat())
+    if info["shipped"]:
+        ctx.spec(s, "Shipped on", info["shipped"].isoformat())
+    if info["ship_to"]:
+        ctx.spec(s, "Shipped to", info["ship_to"])
+    if info["eos"]:
+        ctx.spec(s, "Lenovo support %s" %
+                 ("ended on" if info["eos"] < today else "until"),
+                 info["eos"].isoformat())
+    if info["warranty_type"]:
+        ctx.spec(s, "Warranty type", info["warranty_type"])
     if info["start"]:
         ctx.spec(s, "Warranty from", info["start"].isoformat())
     if info["end"]:
         ctx.spec(s, "Warranty until", info["end"].isoformat())
-    for label, key in (("Shipped CPU", "cpu"), ("Shipped RAM", "ram"),
-                       ("Shipped storage", "disk")):
-        if info[key]:
-            ctx.spec(s, label, info[key])
+    if info["specs"]:
+        for label, value in info["specs"].items():
+            ctx.spec(s, "Shipped " + label.title(), value)
+    else:
+        for label, key in (("Shipped CPU", "cpu"), ("Shipped RAM", "ram"),
+                           ("Shipped storage", "disk")):
+            if info[key]:
+                ctx.spec(s, label, info[key])
     ctx.spec(s, "Data sources", ", ".join(info["sources"]))
-    today = datetime.date.today()
     if info["end"]:
         if info["end"] >= today:
             ctx.add("Warranty", "Warranty status", OK,
@@ -2137,6 +2189,9 @@ def check_warranty(ctx):
     else:
         ctx.add("Warranty", "Warranty status", INFO,
                 "No warranty dates on record")
+    if info["contract"]:
+        ctx.add("Warranty", "Service contract", OK,
+                "An active service contract is registered")
     online_name = info["model"] or info["product"]
     if online_name and ctx.system_model:
         words = lambda t: set(w for w in re.findall(r"[a-z0-9]+", t.lower())

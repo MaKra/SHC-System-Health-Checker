@@ -38,7 +38,7 @@ After the tool check, the main menu offers:
 |--------|--------------|
 | `[n]` Network setup | Connect via Wi-Fi or Ethernet (DHCP), install missing tools |
 | `[s]` System health check | The three-step run below |
-| `[w]` Check serial and warranty | Online lookup at the manufacturer (Lenovo so far): registered model, production date, warranty status, shipped parts. The serial comes from auto detection or manual entry |
+| `[w]` Check serial and warranty | Online lookup at the manufacturer (Lenovo so far): registered model, production and ship date, warranty status, full shipped configuration. The serial comes from auto detection or manual entry |
 | `[q]` Quit | Leave the program |
 
 The health check runs in three steps:
