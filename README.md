@@ -51,7 +51,18 @@ The health check runs in three steps:
 
 After the hardware, manual, automatic and warranty steps you can save a report.
 
-## Test modes (step 4)
+## Serial and warranty check
+
+For Lenovo devices, SHC asks the manufacturer's websites what a serial
+number is registered as: model and machine type, build and ship date, the
+country it was shipped to, warranty dates and type, an active service
+contract and the complete shipped configuration. The serial comes from the
+firmware, or you type it in - handy for checking the sticker on the case.
+SHC flags a serial unknown to Lenovo, a model that does not match the
+hardware, and drives that have apparently run longer than the device has
+existed.
+
+## Test modes (step 3)
 
 | Mode | Duration | What it does |
 |------|----------|--------------|
@@ -66,6 +77,7 @@ Every report is written as text and JSON, named like this:
 ```
 shc-hardware-20260712-142233.txt
 shc-manual-20260712-143001.txt
+shc-warranty-20260712-144512.txt
 shc-automatic-20260712-150845.txt
 ```
 
