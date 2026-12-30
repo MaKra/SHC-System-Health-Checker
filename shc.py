@@ -503,7 +503,8 @@ def online():
         return False
 
 
-def install_tools(missing):
+def install_packages(pkgs):
+    """Install packages with whatever package manager is around."""
     pm = next((p for p in PACKAGE_MANAGERS if have(p[0])), None)
     if not pm:
         ui.line(ui.c(" No supported package manager found.", "yellow"))
@@ -522,13 +523,17 @@ def install_tools(missing):
         if rc:
             ui.line(ui.c(" Package list update reported a problem: " +
                          last_line(out), "yellow"))
-    for pkg in sorted(set(m[1] for m in missing)):
+    for pkg in sorted(set(pkgs)):
         ui.status(" Installing %s ..." % pkg)
         rc, out = run(pm[2] + [pkg], 600)
         if rc:
             ui.line(" %s %s: %s" % (ui.badge(WARN), pkg, last_line(out)))
         else:
             ui.line(" %s %s" % (ui.badge(OK), pkg))
+
+
+def install_tools(missing):
+    install_packages(m[1] for m in missing)
 
 
 def last_line(text):
@@ -539,6 +544,125 @@ def last_line(text):
 def wifi_interfaces():
     return [base(p) for p in find("/sys/class/net/*")
             if exists(p + "/wireless") or exists(p + "/phy80211")]
+
+
+# PCI vendor id -> driver modules to try, firmware package to install
+WIFI_HINTS = {
+    "0x8086": (["iwlwifi"], "firmware-iwlwifi"),            # Intel
+    "0x168c": (["ath11k_pci", "ath10k_pci", "ath9k"],
+               "firmware-atheros"),                         # Qualcomm Atheros
+    "0x17cb": (["ath11k_pci", "ath10k_pci"], "firmware-atheros"),
+    "0x14e4": (["brcmfmac", "b43"], "firmware-brcm80211"),  # Broadcom
+    "0x10ec": (["rtw89_8852be", "rtw88_8822be", "rtw88_8821ce",
+                "rtl8xxxu"], "firmware-realtek"),           # Realtek
+    "0x14c3": (["mt7921e", "mt7921u"], "firmware-misc-nonfree"),  # MediaTek
+}
+
+
+def wifi_chips():
+    """Wireless controllers on the buses, even with no driver loaded."""
+    chips = []
+    names = {}
+    if have("lspci"):
+        for d in parse_lspci(run(["lspci", "-Dvmmnn"])[1]):
+            names[d["slot"]] = d["name"]
+    for p in find("/sys/bus/pci/devices/*"):
+        if read(p + "/class", "") != "0x028000":
+            continue
+        chips.append({
+            "name": names.get(base(p)) or "%s %s" % (read(p + "/vendor", "?"),
+                                                     read(p + "/device", "?")),
+            "vendor": read(p + "/vendor", "").lower(),
+            "driver": base(os.path.realpath(ROOT + p + "/driver"))
+            if exists(p + "/driver") else None,
+            "path": p})
+    for dev in usb_devices().values():
+        if re.search(r"wireless|wlan|802\.11|wi-?fi", dev["name"] or "",
+                     re.I):
+            chips.append({"name": dev["name"] or dev["id"], "vendor": "",
+                          "driver": None, "path": None})
+    return chips
+
+
+def wifi_firmware_log():
+    """Kernel lines that show a firmware load failure."""
+    lines = kernel_log()
+    if not lines:
+        return []
+    hits = [l for l in lines if re.search(r"firmware", l, re.I) and
+            re.search(r"failed|error|missing|timeout", l, re.I)]
+    return hits[-3:]
+
+
+def wifi_diagnose():
+    """Explain a missing Wi-Fi interface. True if one appeared meanwhile."""
+    ui.line(ui.c(" No working Wi-Fi interface - looking for the reason ...",
+                 "yellow"))
+    chips = wifi_chips()
+    if not chips:
+        ui.line(ui.c(" No Wi-Fi hardware visible: disabled in the BIOS/UEFI,"
+                     " removed, or defective.", "yellow"))
+        return False
+    for chip in chips:
+        ui.line(" Found: %s" % chip["name"])
+        modules, package = WIFI_HINTS.get(chip["vendor"], (None, None))
+        if chip["driver"]:
+            ui.line("  Driver loaded (%s)." % chip["driver"])
+            failures = wifi_firmware_log()
+            if not failures:
+                ui.line(ui.c("  No firmware error logged. Check the hardware"
+                             " switch, the Fn key and the BIOS settings.",
+                             "yellow"))
+                continue
+            ui.line(ui.c("  The driver is waiting for firmware that this live"
+                         " system does not carry:", "yellow"))
+            for line in failures:
+                ui.line(ui.c("    " + line[:105], "dim"))
+            package = package or "linux-firmware"
+            if not ui.yes("  Install '%s' now? (needs internet, e.g. an "
+                          "Ethernet cable)" % package, default=True):
+                ui.line("  Alternative: boot a live image with the non-free "
+                        "firmware included.")
+                continue
+            install_packages([package])
+            if chip["path"]:
+                for module in modules or []:
+                    run(["modprobe", "-r", module], 10)
+                for module in modules or []:
+                    run(["modprobe", module], 10)
+        else:
+            if not modules:
+                ui.line(ui.c("  No driver loaded, and none known for this "
+                             "chip - this live system is probably too "
+                             "minimal.", "yellow"))
+                continue
+            ui.status("  Trying to load the driver ...")
+            for module in modules:
+                run(["modprobe", module], 10)
+            if chip["path"] and exists(chip["path"] + "/driver"):
+                chip["driver"] = base(os.path.realpath(
+                    ROOT + chip["path"] + "/driver"))
+                ui.line("  Driver loaded (%s)." % chip["driver"])
+                failures = wifi_firmware_log()
+                if failures:
+                    ui.line(ui.c("  But the firmware is missing on this "
+                                 "live system:", "yellow"))
+                    for line in failures:
+                        ui.line(ui.c("    " + line[:105], "dim"))
+                    if package:
+                        ui.line("  The '%s' package would fix this." % package)
+                elif wifi_interfaces():
+                    ui.line("  %s Adapter is up now." % ui.badge(OK))
+                else:
+                    ui.line(ui.c("  Still no interface - check the hardware "
+                                 "switch and the BIOS settings.", "yellow"))
+            else:
+                ui.line(ui.c("  No driver for this chip in this live system.",
+                             "yellow"))
+                if package:
+                    ui.line("  A live image with the '%s' package, or a "
+                            "less minimal image, would fix this." % package)
+    return bool(wifi_interfaces())
 
 
 def rfkill_unblock():
@@ -755,9 +879,12 @@ def wifi_connect(backend, iface, ssid, sec, password, hidden):
 def wifi_wizard():
     ifaces = wifi_interfaces()
     if not ifaces:
-        ui.line(ui.c(" No Wi-Fi adapter found (or its firmware is missing).",
-                     "yellow"))
-        return
+        if not wifi_diagnose():
+            return
+        ifaces = wifi_interfaces()
+        if not ifaces:
+            return
+        ui.line(" %s Wi-Fi adapter is up." % ui.badge(OK))
     if rfkill_unblock():
         ui.line(ui.c(" Wi-Fi is blocked by a hardware switch or Fn key.",
                      "yellow"))

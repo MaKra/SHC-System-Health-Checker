@@ -123,5 +123,8 @@ only disables its own test - everything else still runs. Debian live
   mode is for.
 - BIOS passwords, company locks (MDM/Autopilot) and theft locks cannot be
   reliably detected. Check those by hand.
+- Minimal live systems may lack Wi-Fi drivers or firmware. The network
+  setup then names the chip, the kernel error and the missing package;
+  official Debian live images carry the firmware already.
 
 MIT license - see [LICENSE](LICENSE).
